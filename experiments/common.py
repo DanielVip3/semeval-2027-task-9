@@ -4,10 +4,15 @@ import random
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import f1_score
+from sklearn.metrics import (
+  f1_score,
+  average_precision_score,
+  precision_recall_fscore_support,
+)
 from sklearn.preprocessing import MultiLabelBinarizer
 
 from functools import lru_cache
+import gc
 
 from PIL import Image
 
@@ -57,6 +62,120 @@ CLASSES = [
   "External_regulation_and_reputation",
 ]
 
+K = len(CLASSES) # 14
+
+ALL_CLASSES = CLASSES + ["None"]
+
+DEFINITIONS = {
+  "Economic": "costs, benefits, or other financial implications",
+  "Capacity_and_resources": "availability of physical, human, or financial resources, and capacity of current systems",
+  "Morality": "religious or ethical implications",
+  "Fairness_and_equality": "balance or distribution of rights, responsibilities, and resources",
+  "Legality_Constitutionality_and_jurisprudence": "rights, freedoms, and authority of individuals, corporations, and government",
+  "Policy_prescription_and_evaluation": "discussion of specific policies aimed at addressing problems",
+  "Crime_and_punishment": "effectiveness and implications of laws and their enforcement",
+  "Security_and_defense": "threats to welfare of the individual, community, or nation",
+  "Health_and_safety": "health care, sanitation, public safety",
+  "Quality_of_life": "threats and opportunities for the individual’s wealth, happiness, and well-being",
+  "Cultural_identity": "traditions, customs, or values of a social group in relation to a policy issue",
+  "Public_opinion": "attitudes and opinions of the general public, including polling and demographics",
+  "Political": "considerations related to politics and politicians, including lobbying, elections, and attempts to sway voters",
+  "External_regulation_and_reputation": "international reputation or foreign policy of the U.S.",
+}
+assert set(DEFINITIONS) == set(CLASSES)
+
+SINGLE = {
+  "1": [[f"The target paragraph frames the issue in terms of {DEFINITIONS[k]}."] for k in CLASSES],
+  "2b": [[f"The image frames the issue in terms of {DEFINITIONS[k]}."] for k in CLASSES],
+}
+
+# Three aspects of each frame
+ASPECTS = {
+  "Economic": [
+    "the financial costs or burdens associated with the issue",
+    "the economic benefits or opportunities associated with the issue",
+    "the consequences of the issue for economic activity or finances"
+  ],
+  "Capacity_and_resources": [
+    "the availability or shortage of physical infrastructure and material resources",
+    "the availability or shortage of human or financial resources",
+    "the ability of existing systems or institutions to meet demand"
+  ],
+  "Morality": [
+    "the ethical principles or moral obligations involved",
+    "whether actions or practices are morally right or wrong",
+    "religious beliefs or moral values relevant to the issue"
+  ],
+  "Fairness_and_equality": [
+    "equal or unequal treatment of individuals or groups",
+    "the fair or unfair distribution of rights or responsibilities",
+    "the fair or unequal allocation of resources and opportunities"
+  ],
+  "Legality_Constitutionality_and_jurisprudence": [
+    "the legal or constitutional rights and freedoms at stake",
+    "the legal powers or jurisdiction of governments and institutions",
+    "the legal standing, interpretation, or judicial resolution of the issue"
+  ],
+  "Policy_prescription_and_evaluation": [
+    "specific policy proposals or possible interventions",
+    "how particular policies are implemented to address the problem",
+    "the effectiveness, consequences, or suitability of existing policies"
+  ],
+  "Crime_and_punishment": [
+    "criminal conduct or violations of the law",
+    "the enforcement of laws and the policing of criminal activity",
+    "punishment, prosecution, or the effectiveness of the criminal justice response"
+  ],
+  "Security_and_defense": [
+    "threats to the security of individuals or communities",
+    "threats to national security, borders, or defense",
+    "measures intended to protect people or the nation from security threats"
+  ],
+  "Health_and_safety": [
+    "physical or mental health and access to health care",
+    "sanitation, disease, or other public health risks",
+    "the prevention of injuries or dangers to public safety"
+  ],
+  "Quality_of_life": [
+    "the consequences for everyday living conditions and material well-being",
+    "the consequences for personal happiness or satisfaction",
+    "opportunities or threats to an individual’s overall quality of life"
+  ],
+  "Cultural_identity": [
+    "the traditions or customs of a social group",
+    "the cultural values, beliefs, or practices of a community",
+    "the preservation or expression of a group’s cultural identity"
+  ],
+  "Public_opinion": [
+    "the views, attitudes, or reactions of the general public",
+    "polling or other measurements of public sentiment",
+    "differences in public attitudes across demographic or social groups"
+  ],
+  "Political": [
+    "the interests, strategies, or actions of politicians and political parties",
+    "elections, electoral competition, or attempts to influence voters",
+    "political negotiations, lobbying, or struggles for political power"
+  ],
+  "External_regulation_and_reputation": [
+    "the international standing or reputation of the United States",
+    "the foreign policy or diplomatic relations of the United States",
+    "international institutions, rules, or external pressures affecting the United States"
+  ],
+}
+assert set(ASPECTS) == set(CLASSES) and all(len(v) == 3 for v in ASPECTS.values())
+
+MULTIPLE = [
+  [
+    f"The target paragraph frames the issue in terms of {aspect}."
+    for aspect in ASPECTS[k]
+  ] for k in CLASSES
+]
+
+BASE_MODEL_VERIFIER = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
+
+ST1_MAX_LEN = 256
+ST2_MAX_LEN = 384
+
 DATASET_FILES = {
   ("train", "1"): "subtask-1-annotations.txt",
   ("dev", "1"): "subtask-1-participant.txt",
@@ -90,6 +209,14 @@ def seed_everything(seed: int = 1):
     torch.backends.cudnn.benchmark = False
 
 seed_everything(SEED)
+
+
+# Run garbage collection and release unused cached GPU memory
+def clear_gpu():
+  gc.collect()
+
+  if torch is not None and torch.cuda.is_available():
+    torch.cuda.empty_cache()
 
 
 
@@ -441,12 +568,66 @@ def stratified_article_split(data_root):
   return fit_ids, val_ids, test_ids
 
 
+def load_datasets_standard(data_root):
+  """
+  Load the English training and official development sets for
+  Subtasks 1 and 2b, preserving the original order of dev examples.
+  """
+
+  train1 = load_dataset(data_root, split="train", subtask="1")
+  dev1 = load_dataset(data_root, split="dev", subtask="1", sort=False)
+
+  train2 = load_dataset(data_root, split="train", subtask="2b", marker=None)
+  dev2 = load_dataset(data_root, split="dev", subtask="2b", marker=None, sort=False)
+
+  return train1, dev1, train2, dev2
+
+
+def split_dataset(ds, splits):
+  """
+  Split a dataset into training, validation and test sets using
+  precomputed article IDs, keeping examples from the same article together.
+  """
+  
+  parts = {
+    name: select_articles(ds, ids)
+    for name, ids in splits.items()
+  }
+
+  assert sum(map(len, parts.values())) == len(ds)
+  return parts
+
+
+def load_saved_captions(df, path):
+  """
+  Load previously generated captions and match them to images by file name,
+  preserving the dataset order.
+  """
+
+  captions = pd.read_csv(path)
+
+  assert captions["file-name"].is_unique
+
+  values = df["file-name"].map(
+    captions.set_index("file-name")["caption"]
+  )
+
+  assert values.notna().all(), f"Missing captions in {path}"
+  assert values.str.strip().ne("").all(), f"Empty captions in {path}"
+
+  return values
+
 
 # === FUNCTIONS FOR EVALUATION ===
 
 def encode_labels(labels, classes=CLASSES): # encode to multihot
   """Convert lists of frames to binary indicators in the class order."""
   return MultiLabelBinarizer(classes=classes).fit_transform(labels)
+
+
+def targets(ds):
+  """Convert gold frame annotations into binary vectors of length K."""
+  return encode_labels(ds[GOLD_LABELS]).astype(np.float32)
 
 
 def decode_labels(indicators, classes=CLASSES):
@@ -475,6 +656,52 @@ def score_multihot(gold, predictions):
     "micro_f1": f1_score(y_true, y_pred, average="micro", zero_division=0),
     "macro_f1": f1_score(y_true, y_pred, average="macro", zero_division=0),
   }
+
+
+def score_multihot_extended(y_true, z_logits, pred_bin):
+  """Return Micro-F1, Macro-F1, Micro AP, Micro Precision and Recall, and other metrics."""
+  
+  yy = add_none_column(y_true.astype(bool))
+  pp = add_none_column(pred_bin.astype(bool))
+
+  micro_p, micro_r, _, _ = precision_recall_fscore_support(yy, pp, average="micro", zero_division=0)
+
+  pr, re, f1, sup = precision_recall_fscore_support(yy, pp, average=None, zero_division=0)
+
+  return {
+    **score_multihot(y_true, pred_bin),
+    "micro_ap": float(average_precision_score(y_true, z_logits, average="micro")),
+    "precision": float(micro_p),
+    "recall": float(micro_r),
+    "mean_pred_frames": float(pred_bin.sum(axis=1).mean()),
+    "mean_gold_frames": float(y_true.sum(axis=1).mean()),
+    "none_support": int(sup[-1]),
+    "none_predicted": int(pp[:, -1].sum()),
+    "none_precision": float(pr[-1]),
+    "none_recall": float(re[-1]),
+    "none_f1": float(f1[-1]),
+  }
+
+
+def per_frame_metrics(y, pred):
+  """
+  Compute precision, recall, F1, gold support and prediction count
+  separately for each frame, including the None class.
+  """
+  
+  yy = add_none_column(y.astype(bool))
+  pp = add_none_column(pred.astype(bool))
+  
+  pr, re, f1, support = precision_recall_fscore_support(yy, pp, average=None, zero_division=0)
+  
+  return pd.DataFrame({
+    "frame": ALL_CLASSES,
+    "support": support,
+    "predicted": pp.sum(axis=0),
+    "precision": pr,
+    "recall": re,
+    "f1": f1
+  })
 
 
 def align_predictions(rows, predictions, keys):
@@ -553,3 +780,326 @@ def load_rgb_image(img_path: str, fallback_size=(224, 224)) -> tuple:
     print(f"[WARN] Could not decode image {Path(img_path).name}: {exc}. Using gray fallback.")
     
     return Image.new("RGB", fallback_size, (128, 128, 128)), False
+
+
+
+# === FRAME VERIFICATION ===
+
+def paragraph_text(row, include_title=True):
+  """
+  Build the textual input (premise) for Subtask 1 frame verification using the target
+  paragraph and, optionally, the article title.
+  """
+
+  if include_title:
+    title = row["article"].splitlines()[0] if row["article"] else ""
+    return f"Title: {title}\nTarget paragraph: {row['paragraph']}"
+
+  return f"Target paragraph: {row['paragraph']}"
+
+
+def build_st2b_premise(row, k, context=False, caption_override=None, definitions=DEFINITIONS):
+  """
+  Build the premise for Subtask 2b starting from the image caption.
+  - context=False: use the caption alone.
+  - context=True: add the number of article paragraphs containing
+    the candidate frame k and the total number of annotated paragraphs.
+  - context="semantic": add the definitions of all gold article frames.
+
+  caption_override allows replacing the original caption for error analysis.
+  """
+  
+  cap_text = row["caption"] if caption_override is None else caption_override
+  caption = "Visual description: " + str(cap_text)
+
+  if not context:
+    return caption
+
+  labels = row["text_frame_labels"]
+
+  if context == "semantic":
+    frames = [
+      definitions[frame]
+      for frame in CLASSES
+      if any(frame in item for item in labels)
+    ]
+
+    if not frames:
+      return caption
+
+    return (
+      f"{caption}\nThe accompanying article frames the issue "
+      f"in terms of: {'; '.join(frames)}."
+    )
+
+  count = sum(CLASSES[k] in item for item in labels)
+
+  return (
+    f"{caption}\nArticle context: the candidate frame occurs "
+    f"in {count} of {len(labels)} annotated text paragraphs.\n"
+  )
+
+
+def premise(row, k, task, context=False, include_title=True, definitions=DEFINITIONS):
+  """
+  Build the premise for the selected subtask using either the article
+  paragraph or the image caption, with optional contextual information.
+  """
+  
+  if task == "1":
+    return paragraph_text(row, include_title)
+
+  return build_st2b_premise(row, k, context, definitions=definitions)
+
+
+class FrameDataset:
+  """
+  Dataset shared by the multilabel classifier and the NLI frame verifier.
+  The multilabel classifier processes one input per example, while the
+  verifier processes one group of H premise-hypothesis pairs per candidate
+  frame. All hypotheses in a group share the same binary target.
+  """
+  
+  def __init__(
+    self, df, tokenize, task, hypotheses, context=False,
+    labelled=True, max_length=None, include_title=True,
+    definitions=DEFINITIONS
+  ):
+    """
+    Prepare and tokenize all model inputs.
+    hypotheses=None selects the multilabel classifier.
+    Otherwise, hypotheses contains one or more hypotheses per frame.
+    
+    H is the number of hypotheses per frame.    
+    """
+    
+    
+    self.multilabel = hypotheses is None
+
+    max_len = max_length
+    if max_len is None:
+      max_len = ST1_MAX_LEN if task == "1" else ST2_MAX_LEN
+
+    if self.multilabel:
+      self.H = 1
+
+      self.enc = tokenize([
+          paragraph_text(r, include_title)
+          for _, r in df.iterrows()
+        ],
+        truncation=True,
+        max_length=max_len
+      )
+
+      self.y = targets(df) if labelled else None
+
+    else:
+        self.H = len(hypotheses[0])
+
+        premises, hyps = [], []
+
+        for _, r in df.iterrows():
+          for k, group in enumerate(hypotheses):
+            text = premise(r, k, task, context, include_title, definitions)
+
+            premises.extend([text] * self.H)
+            hyps.extend(group)
+
+        self.enc = tokenize(
+            premises, hyps,
+            truncation="only_first",
+            max_length=max_len
+        )
+
+        self.y = targets(df).ravel() if labelled else None
+
+    self.n = len(df) if self.multilabel else len(df) * K
+
+  def __len__(self):
+    """
+    Return the number of samples for multilabel classification,
+    or the number of sample-frame pairs for NLI verification.
+    """
+    
+    return self.n
+
+  def __getitem__(self, i):
+    start = i * self.H
+
+    group = [
+      {k: v[j] for k, v in self.enc.items()}
+      for j in range(start, start + self.H)
+    ]
+
+    return group, None if self.y is None else self.y[i]
+
+
+def make_loader(ds, tokenize, batch_size, train=False):
+  """
+  Create a DataLoader with dynamic padding and optional training shuffling.
+  Divide the batch size by H to keep the number of model inputs per batch
+  approximately constant when using multiple hypotheses.
+  """
+  
+  from torch.utils.data import DataLoader
+
+  def collate(items):
+    """
+    Flatten the groups of hypotheses, pad inputs to the longest sequence
+    in the batch and convert targets to a floating-point tensor.
+    """
+    
+    groups, y = zip(*items)
+
+    x = tokenize.pad(
+      [item for group in groups for item in group],
+      padding=True,
+      return_tensors="pt"
+    )
+
+    labels = (
+      None if y[0] is None
+      else torch.from_numpy(np.asarray(y, dtype=np.float32))
+    )
+
+    return x, labels
+
+  return DataLoader(
+    ds,
+    batch_size=max(1, batch_size // ds.H),
+    shuffle=train,
+    collate_fn=collate
+  )
+
+
+def load_verifier_model(source, multilabel=False, *, device):
+  """
+  Load a pretrained model or a fine-tuned checkpoint and its tokenizer.
+  
+  When multilabel=True, configure the classification head to predict K
+  independent frame logits instead of the three NLI logits.
+  
+  Load parameters in FP32 to support mixed-precision training.
+  """
+  
+  from transformers import (
+    AutoTokenizer,
+    AutoModelForSequenceClassification
+  )
+
+  source = str(source)
+  
+  # Use pretrained NLI model
+  tokenizer = AutoTokenizer.from_pretrained(source)
+
+  kwargs = {
+    "dtype": torch.float32
+  }
+
+  if multilabel:
+    # Swap head with 14-labels classification head
+    kwargs.update(
+      num_labels=K,
+      id2label=dict(enumerate(CLASSES)),
+      label2id={k: i for i, k in enumerate(CLASSES)},
+      ignore_mismatched_sizes=True
+    )
+
+  model = AutoModelForSequenceClassification.from_pretrained(source, **kwargs)
+
+  return model.to(device), tokenizer
+
+
+def logit(p, eps=None):
+  """
+  Convert a probability p into its logit, log(p / (1 - p)).
+  Optional clipping with eps prevents infinite values at probabilities 0 and 1.
+  """
+  
+  if eps is not None:
+    p = np.clip(p, eps, 1 - eps)
+
+  return np.log(p / (1 - p))
+
+
+def nli_entailment_logit(z, id2label):
+  """
+  Convert the three NLI logits into a single binary logit for entailment,
+  treating neutrality and contradiction as non-entailment.
+
+  id2label identifies the position of each NLI class in the model output.
+  """
+  
+  ids = {str(v).lower(): int(k) for k, v in id2label.items()}
+
+  assert set(ids) == {"entailment", "neutral", "contradiction"}, ids
+
+  return z[:, ids["entailment"]] - torch.logsumexp(
+    z[:, [ids["neutral"], ids["contradiction"]]], dim=1
+  )
+
+
+def frame_logits(model, inputs, H=1, aggregation="max", multilabel=False, return_aspects=False):
+  """
+  Compute one binary logit per candidate frame.
+  For the multilabel classifier, return the model outputs directly.
+  For NLI, convert each hypothesis score into a binary entailment logit.
+  
+  If H > 1, aggregate the entailment probabilities by maximum or mean.
+  return_aspects=True returns the individual hypothesis logits instead,
+  allowing separate analysis of each semantic aspect.
+  """
+  
+  z = model(**inputs.to(model.device)).logits.float()
+
+  if multilabel:
+    return z
+
+  z = nli_entailment_logit(z, model.config.id2label)
+  z = z.reshape(-1, H)
+
+  if return_aspects:
+    return z
+
+  # Equivalent to torch.logit(z.sigmoid().max(dim=1)) as sigmoid is
+  # monotonic strictly increasing
+  if aggregation == "max":
+    return z.max(dim=1).values
+
+  if aggregation == "mean":
+    return torch.logit(z.sigmoid().mean(dim=1), eps=1e-6)
+
+  raise ValueError(f"Unknown aggregation: {aggregation}")
+
+
+@torch.inference_mode()
+def predict_verifier(model, loader, aggregation="max", *, dtype, return_aspects=False):
+  """
+  Run inference without gradient computation and collect logits across batches.
+  Use mixed precision on CUDA according to dtype.
+  
+  Return an array of shape (N, K), or (N, K, H) when return_aspects=True,
+  where N is the number of examples and H the number of hypotheses per frame.
+  """
+
+  model.eval()
+  ds = loader.dataset
+
+  scores = []
+
+  for x, _ in loader:
+    with torch.autocast(model.device.type, dtype=dtype, enabled=model.device.type == "cuda"):
+      z = frame_logits(model, x, ds.H, aggregation, ds.multilabel, return_aspects)
+
+    scores.append(z.cpu().numpy())
+
+  z = np.concatenate(scores)
+
+  if return_aspects and not ds.multilabel:
+    z = z.reshape(-1, K, ds.H)
+  else:
+    z = z.reshape(-1, K)
+
+  assert np.isfinite(z).all()
+
+  return z
