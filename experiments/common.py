@@ -303,41 +303,41 @@ def load_images(directory, *, labelled):
 
 
 def load_text_frames(directory, *, labelled):
-    """Read the text frames that are available to Subtask 2b."""
-    filename = (
-      "subtask-1-annotations.txt" if labelled
-      else "subtask-1-annotations-for-subtask-2b-participant.txt"
-    )
-    
-    return read_paragraphs(Path(directory) / filename, labelled=True)
+  """Read the text frames that are available to Subtask 2b."""
+  filename = (
+    "subtask-1-annotations.txt" if labelled
+    else "subtask-1-annotations-for-subtask-2b-participant.txt"
+  )
+  
+  return read_paragraphs(Path(directory) / filename, labelled=True)
 
 
 def article_with_frames(article, spans, marker, article_name):
-    """
-    Given an article and its paragraph spans (list of triples (start, end, labels)),
-    returns the paragraphs text and a list of paragraph frames, using "marker"
-    as a prefix before listing the frames.
-    """
+  """
+  Given an article and its paragraph spans (list of triples (start, end, labels)),
+  returns the paragraphs text and a list of paragraph frames, using "marker"
+  as a prefix before listing the frames.
+  """
 
-    encoded = article.encode("utf-16-le")
-    article_length = len(encoded) // 2
+  encoded = article.encode("utf-16-le")
+  article_length = len(encoded) // 2
 
-    chunks = []
-    cursor = 0
-    
-    for start, end, labels in sorted(spans):
-      if not cursor <= start < end <= article_length:
-        raise ValueError(f"Invalid offsets in {article_name}: {(start, end)}")
-    
-      stop = end + 1
-      chunks.append(encoded[2 * cursor:2 * stop].decode("utf-16-le"))
+  chunks = []
+  cursor = 0
   
-      frames = ", ".join(labels) if labels else "[]"
-      chunks.append(f"\n[{marker}: {frames}]\n")
-      cursor = stop
-    
-    chunks.append(encoded[2 * cursor:].decode("utf-16-le"))
-    return "".join(chunks)
+  for start, end, labels in sorted(spans):
+    if not cursor <= start < end <= article_length:
+      raise ValueError(f"Invalid offsets in {article_name}: {(start, end)}")
+  
+    stop = end + 1
+    chunks.append(encoded[2 * cursor:2 * stop].decode("utf-16-le"))
+
+    frames = ", ".join(labels) if labels else "[]"
+    chunks.append(f"\n[{marker}: {frames}]\n")
+    cursor = stop
+  
+  chunks.append(encoded[2 * cursor:].decode("utf-16-le"))
+  return "".join(chunks)
 
 
 def _dataset_dirs(data_root, *, split, subtask, language="EN"):
@@ -1103,3 +1103,67 @@ def predict_verifier(model, loader, aggregation="max", *, dtype, return_aspects=
   assert np.isfinite(z).all()
 
   return z
+
+
+def paired_bootstrap(y, predictions, cluster_ids, contrasts, *, draws=10_000):
+  """
+  Estimate 95% confidence intervals for differences in Micro-F1
+  using paired cluster-level bootstrap resampling.
+
+  A contrast is a linear combination of model scores, described as a dictionary:
+  {
+    "name": {(level, "name"): coefficient, ...}
+  }
+  """
+
+  y = add_none_column(np.asarray(y, dtype=bool))
+
+  clusters, inverse = np.unique(cluster_ids, return_inverse=True)
+  n = len(clusters)
+
+  rng = np.random.default_rng(SEED)
+  weights = rng.multinomial(n, np.full(n, 1 / n), size=draws)
+
+  point, replicas = {}, {}
+
+  def micro_f1(counts):
+    tp, fp, fn = counts.T
+    denom = 2 * tp + fp + fn
+    return np.divide(
+      2 * tp, denom,
+      where=denom > 0,
+      out=np.zeros_like(denom, dtype=float)
+    )
+
+  for name, pred in predictions.items():
+    p = add_none_column(np.asarray(pred, dtype=bool))
+    assert p.shape == y.shape
+
+    counts = np.column_stack([
+      (y & p).sum(axis=1),
+      (~y & p).sum(axis=1),
+      (y & ~p).sum(axis=1)
+    ])
+
+    pooled = np.zeros((n, 3), dtype=np.int64)
+    np.add.at(pooled, inverse, counts)
+
+    point[name] = float(micro_f1(pooled.sum(axis=0)))
+    replicas[name] = micro_f1(weights @ pooled)
+
+  results = []
+
+  for name, coefficients in contrasts.items():
+    delta = sum(w * point[arm] for arm, w in coefficients.items())
+    rep = sum(w * replicas[arm] for arm, w in coefficients.items())
+
+    lo, hi = np.quantile(rep, [.025, .975])
+
+    results.append({
+      "contrast": name,
+      "delta_micro_f1": delta,
+      "ci95_low": lo,
+      "ci95_high": hi
+    })
+
+  return pd.DataFrame(results)
