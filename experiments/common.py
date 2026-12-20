@@ -263,8 +263,13 @@ def read_article(path):
   return Path(path).read_bytes().decode("utf-8")
 
 
-def load_images(directory, *, labelled):
-  """Read image keys, paths and raw articles for training or for a dev track."""
+def load_images(directory, *, labelled, initial=False):
+  """
+  Load images, their associated articles and visual frame annotations.
+  
+  initial=True handles the different directory structure and file naming
+  convention of the initial training release.
+  """
   
   directory = Path(directory)
   filename = "subtask-2-annotations.txt" if labelled else f"subtask-2b-participant.txt"
@@ -277,8 +282,13 @@ def load_images(directory, *, labelled):
     
     name, *labels = line.strip().split("\t")
     
-    image_path = directory / "raw-documents" / name
-    article_path = image_path.with_suffix(".txt")
+    if initial:
+      image_path = directory / "images" / name
+      doc = image_path.stem.removeprefix("EN_").removesuffix("_image")
+      article_path = image_path.parent / f"EN_M_TRAIN_{doc}.txt"
+    else:
+      image_path = directory / "raw-documents" / name
+      article_path = image_path.with_suffix(".txt")
     
     if article_path not in articles:
       articles[article_path] = read_article(article_path)
@@ -300,6 +310,18 @@ def load_images(directory, *, labelled):
     
   columns = ["file-name", "image-path", "article"]
   return pd.DataFrame(rows, columns=[*columns, GOLD_LABELS] if labelled else columns)
+
+
+def load_initial_images(data_root):
+  """
+  Load the 400 English article-image pairs from the initial training
+  release. Visual frame annotations are available, but gold text
+  frame annotations are not.
+  """
+
+  directory = Path(data_root) / "1_initial-training-data" / "subtask2"
+
+  return load_images(directory, labelled=True, initial=True)
 
 
 def load_text_frames(directory, *, labelled):
@@ -343,10 +365,11 @@ def article_with_frames(article, spans, marker, article_name):
 def _dataset_dirs(data_root, *, split, subtask, language="EN"):
   """
   FUNCTION FOR INTERNAL USE.
-  Return directories (from root path) according to split, subtask and language.
-  
-  For training, at the moment, this function loads batches 1 and 2 EN for subtask 1,
-  and batch 2 for subtask 2b.
+  Return dataset directories for the requested split, subtask and language.
+
+  Subtask 1 uses the initial and final training releases.
+  Subtask 2b uses the final training release, which provides both visual
+  and textual frame annotations.
   """
   
   # Each subtask uses different filenames for train and dev.
@@ -356,7 +379,6 @@ def _dataset_dirs(data_root, *, split, subtask, language="EN"):
 
   # Search for the exact filename under the dataset root.
   # Keep only files in the requested language folder.
-  # Sorting puts batch 1 before batch 2 with the current folder names.
   directories = sorted(
     path.parent
     for path in Path(data_root).rglob(filename)
@@ -458,7 +480,8 @@ def load_dataset(data_root, *, split, subtask, language="EN", marker="Gold text 
   """
   Load a train or dev (enriched) dataset from its root directory.
   
-  train_batch can be "1", "2" or None, and allows to specify a specific batch if split = "train".
+  train_batch selects a specific training release (e.g. "1" or "6").
+  If None, all compatible releases are loaded.
   """
   
   directories = _dataset_dirs(data_root, split=split, subtask=subtask, language=language,)
