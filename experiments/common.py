@@ -14,7 +14,7 @@ from sklearn.preprocessing import MultiLabelBinarizer
 from functools import lru_cache
 import gc
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 try:
   import torch
@@ -171,6 +171,126 @@ MULTIPLE = [
   ] for k in CLASSES
 ]
 
+
+
+# === START OF LLM PROMPTS ===
+
+MODEL_TEMPERATURE = 0.2
+MODEL_MAX_TOKENS = 1024
+
+SYS_PROMPT = f"""
+You are an intelligent and logical journalism scholar conducting analysis of news articles.
+Your task is to identify the generic media frames expressed in specific news paragraphs.
+Only output valid JSON and no other text.\n
+"""
+
+FRAMES = "\n" + ",\n".join(
+  f"{frame} - {DEFINITIONS[frame]}"
+  for frame in CLASSES
+) + "\n"
+
+GENERIC_FRAMING_PROMPT = f"""
+Framing is a way of classifying and categorizing information that allows audiences to make sense of and give meaning to the world around them (Goffman, 1974).
+Entman (1993) has defined framing as "making some aspects of reality more salient in a text in order to promote a particular problem definition, causal interpretation, moral evaluation, and/or treatment recommendation for the item described".
+Frames serve as metacommunicative structures that use reasoning devices such as metaphors, lexical choices, images, symbols, and actors to evoke a latent message for media users (Gamson, 1995).
+The generic media frames and their definitions are:
+{ FRAMES }
+"""
+
+CLASSIFICATION_PROMPT = """
+Identify the generic media frames expressed in a paragraph using the definitions provided above.
+
+Distinguish the subject matter of a paragraph from the perspective through which it presents that subject.
+
+A paragraph may express zero, one, or multiple frames. If none of the listed frames apply, return an empty list.
+
+When article context is provided, use it to interpret the target paragraph rather than to classify the article as a whole.
+
+Use only the exact frame names provided in the list.
+"""
+
+SINGLE_OUTPUT_PROMPT = """
+Classify the following target paragraph.
+Return the applicable frame names in "frames-list" and a brief explanation in "reason", as a JSON object.
+If no frame is clearly supported, return an empty list. An empty list is a valid and complete classification.
+"""
+
+JOINT_OUTPUT_PROMPT = """
+Classify each following target paragraph separately.
+For each paragraph ID, return the applicable frame names in "frames-list" and a brief explanation in "reason", as a JSON object.
+If no frame is clearly supported, return an empty list. An empty list is a valid and complete classification.
+"""
+
+POST_PROMPT = """
+Output only the valid JSON and no other text.
+Keep each "reason" to at most one short sentence.
+"""
+
+
+IMAGE_SYS_PROMPT = """
+You are an intelligent and logical journalism scholar conducting analysis of images associated with news articles.
+Only output valid JSON and no other text.
+"""
+
+IMAGE_FRAMES = """
+Economic - Financial costs, benefits, or activity. Look for visible money, taxes, funding, or clear financial signage. Formal attire alone is insufficient.
+Capacity_and_resources - Availability or scarcity of staff, infrastructure, materials, or funds. Look for visible labor, facilities, shortages, or surpluses.
+Morality - Ethical, religious, or moral implications. Look for meaningful religious symbols, ceremonies, or explicit moral appeals.
+Fairness_and_equality - Equal or unequal rights, treatment, or access. Look for civil-rights signs, anti-discrimination appeals, or visual evidence of unequal treatment.
+Legality_Constitutionality_and_jurisprudence - Legal rights, authority, and procedures. Look for courts, judges, or legal documents. Sports officiating is outside this category.
+Policy_prescription_and_evaluation - Concrete policy proposals, implementation, or evaluation. Look for visible policy documents, evidence, or policy deliberation. Formal meetings alone are insufficient.
+Crime_and_punishment - Crime, arrests, investigations, criminal trials, or punishment. Look for cues such as an arrest or an active crime-scene investigation.
+Security_and_defense - Threats and protection at community or national level. Look for military personnel, weapons, border control, or surveillance used for defense.
+Health_and_safety - Health care, injury, disease, sanitation, or public safety. Look for medical treatment, protective equipment, or visible warnings. Ordinary food, cars, and sports require additional evidence.
+Quality_of_life - Living conditions and everyday well-being. Look for material hardship, homelessness, or visible indications of living standards.
+Cultural_identity - Traditions, customs, or collective identity. Look for cultural performances, traditional dress, art, or group-specific symbols.
+Public_opinion - Public attitudes and collective action. Look for demonstrations, strikes, petitions, or people expressing a collective position.
+Political - Elections, campaigns, political power, or political actors. Look for ballots, campaign material, or identifiable political actors in a relevant setting.
+External_regulation_and_reputation - Foreign policy, international standing, or external oversight. Look for cross-country delegations, international summits, or clearly identifiable international institutions.
+"""
+
+IMAGE_GENERIC_FRAMING_PROMPT = f"""
+A media frame is the perspective through which a news item presents a subject.
+Framing makes certain aspects of an event or issue more salient and can shape how audiences understand the problem, its causes, its moral implications, or possible responses.
+
+In a news image, framing can be conveyed by the choice of scene, who or what is foregrounded, visual composition, symbols, gestures, and visible text.
+The subject is what the image depicts. The frame is the perspective those visual choices emphasize.
+
+The generic media frames and their definitions are:
+{IMAGE_FRAMES}
+"""
+
+IMAGE_CLASSIFICATION_PROMPT = """
+Identify the generic media frames expressed by the target image.
+Consider its main subject, visible details, and how the scene is presented.
+Distinguish what the image depicts from the perspective it emphasizes.
+
+Assign a frame to the image only when the image supports that interpretation.
+For each selected frame, identify a visible cue and consider what it emphasizes in this particular scene.
+An object, person, or setting can support different frames depending on how it is shown.
+
+If article context is provided, use it to identify people, places, or events and interpret the image.
+
+The provided gold text frames describe how the article's paragraphs present the issue.
+Do not copy them into the image prediction or treat their presence in the article as evidence for a visual frame.
+The image may reinforce, complement, or contradict the article's gold text frames.
+It may emphasize an entirely different aspect of the issue or create a misleading impression through the choice of scene, cropping, or composition.
+If the image and article suggest different perspectives, classify the perspective conveyed by the image.
+The image frames may have no overlap with the gold text frames.
+Select each frame based on what the image communicates.
+If the article supports a frame but the image does not, leave that frame out.
+
+An image may express zero, one, or multiple frames. Use only the exact frame names listed above.
+"""
+
+OUTPUT_INSTRUCTION = {
+  "Reason": "Return a JSON object with \"frames-list\" and \"reason\". If no frame is supported, return an empty list.\nKeep \"reason\" to one short sentence.\n",
+  "EOS": "Return a JSON object with \"frames-list\". If no frame is supported, return an empty list.\n",
+}
+
+# === END OF LLM PROMPTS ===
+
+
 BASE_MODEL_VERIFIER = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
 
 ST1_MAX_LEN = 256
@@ -261,6 +381,16 @@ def read_paragraphs(path, *, labelled):
 def read_article(path):
   """Read an article's content."""
   return Path(path).read_bytes().decode("utf-8")
+
+
+def load_image_llm(path):
+  """Load an image and cap its longest side, preserving the aspect ratio."""
+
+  with Image.open(path) as source:
+    image = ImageOps.exif_transpose(source).convert("RGB")
+
+  image.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), Image.Resampling.LANCZOS)
+  return image
 
 
 def load_images(directory, *, labelled, initial=False):
@@ -591,17 +721,17 @@ def stratified_article_split(data_root):
   return fit_ids, val_ids, test_ids
 
 
-def load_datasets_standard(data_root):
+def load_datasets_standard(data_root, *, marker=None):
   """
   Load the English training and official development sets for
   Subtasks 1 and 2b, preserving the original order of dev examples.
   """
-
+  
   train1 = load_dataset(data_root, split="train", subtask="1")
   dev1 = load_dataset(data_root, split="dev", subtask="1", sort=False)
 
-  train2 = load_dataset(data_root, split="train", subtask="2b", marker=None)
-  dev2 = load_dataset(data_root, split="dev", subtask="2b", marker=None, sort=False)
+  train2 = load_dataset(data_root, split="train", subtask="2b", marker=marker)
+  dev2 = load_dataset(data_root, split="dev", subtask="2b", marker=marker, sort=False)
 
   return train1, dev1, train2, dev2
 
@@ -1190,3 +1320,72 @@ def paired_bootstrap(y, predictions, cluster_ids, contrasts, *, draws=10_000):
     })
 
   return pd.DataFrame(results)
+
+
+
+# === LLM experiments ===
+
+try:
+  from typing import Literal
+  from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+  Frame = Literal[*CLASSES]
+
+  # Structures used for structured JSON output
+
+  class ParagraphClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    frames_list: list[Frame] = Field(alias="frames-list")
+
+  class ParagraphClassificationWithReason(ParagraphClassification):
+    reason: str
+  
+
+  def parse_answer(answer, protocol="Reason"):
+    """
+    Validate a JSON LLM answer and return its frames and optional reason.
+    Return None for a missing or invalid answer.
+    """
+
+    schema = (
+      ParagraphClassificationWithReason
+      if protocol == "Reason"
+      else ParagraphClassification
+    )
+
+    if answer is None:
+      return None, None
+
+    try:
+      result = schema.model_validate_json(answer)
+      return list(dict.fromkeys(result.frames_list)), getattr(result, "reason", None)
+    except ValidationError:
+      return None, None
+
+except ImportError:
+  pass
+
+def build_image_messages(row, protocol="Reason", use_context=False):
+  """
+  Build a message containing the image and its classification prompt.
+  Include the article and gold text frames if use_context is true.
+  """
+  
+  parts = [
+    IMAGE_GENERIC_FRAMING_PROMPT,
+    IMAGE_CLASSIFICATION_PROMPT + OUTPUT_INSTRUCTION[protocol],
+  ]
+
+  if use_context:
+    parts.append(
+      f"ARTICLE CONTEXT WITH GOLD TEXT FRAMES:\n{row['article_context']}"
+    )
+
+  return [
+    {"role": "system", "content": IMAGE_SYS_PROMPT},
+    {"role": "user", "content": [
+      {"type": "image"},
+      {"type": "text", "text": "\n\n".join(parts)},
+    ]},
+  ]
