@@ -211,19 +211,18 @@ Use only the exact frame names provided in the list.
 
 SINGLE_OUTPUT_PROMPT = """
 Classify the following target paragraph.
-Return the applicable frame names in "frames-list" and a brief explanation in "reason", as a JSON object.
+Return the applicable frame names in "frames-list", as a JSON object.
 If no frame is clearly supported, return an empty list. An empty list is a valid and complete classification.
 """
 
 JOINT_OUTPUT_PROMPT = """
 Classify each following target paragraph separately.
-For each paragraph ID, return the applicable frame names in "frames-list" and a brief explanation in "reason", as a JSON object.
+For each paragraph ID, return the applicable frame names in "frames-list", as a JSON object.
 If no frame is clearly supported, return an empty list. An empty list is a valid and complete classification.
 """
 
 POST_PROMPT = """
 Output only the valid JSON and no other text.
-Keep each "reason" to at most one short sentence.
 """
 
 
@@ -281,12 +280,10 @@ Select each frame based on what the image communicates.
 If the article supports a frame but the image does not, leave that frame out.
 
 An image may express zero, one, or multiple frames. Use only the exact frame names listed above.
-"""
 
-OUTPUT_INSTRUCTION = {
-  "Reason": "Return a JSON object with \"frames-list\" and \"reason\". If no frame is supported, return an empty list.\nKeep \"reason\" to one short sentence.\n",
-  "EOS": "Return a JSON object with \"frames-list\". If no frame is supported, return an empty list.\n",
-}
+Return the applicable frame names in "frames-list", as a JSON object.
+If no frame is clearly supported, return an empty list. An empty list is a valid and complete classification.
+"""
 
 # === END OF LLM PROMPTS ===
 
@@ -1337,36 +1334,27 @@ try:
     model_config = ConfigDict(extra="forbid")
 
     frames_list: list[Frame] = Field(alias="frames-list")
-
-  class ParagraphClassificationWithReason(ParagraphClassification):
-    reason: str
   
 
-  def parse_answer(answer, protocol="Reason"):
+  def parse_answer(answer):
     """
-    Validate a JSON LLM answer and return its frames and optional reason.
+    Validate a JSON LLM answer and return its frames.
     Return None for a missing or invalid answer.
     """
 
-    schema = (
-      ParagraphClassificationWithReason
-      if protocol == "Reason"
-      else ParagraphClassification
-    )
-
     if answer is None:
-      return None, None
+      return None
 
     try:
-      result = schema.model_validate_json(answer)
-      return list(dict.fromkeys(result.frames_list)), getattr(result, "reason", None)
+      result = ParagraphClassification.model_validate_json(answer)
+      return list(dict.fromkeys(result.frames_list))
     except ValidationError:
-      return None, None
+      return None
 
 except ImportError:
   pass
 
-def build_image_messages(row, protocol="Reason", use_context=False):
+def build_image_messages(row, use_context=False):
   """
   Build a message containing the image and its classification prompt.
   Include the article and gold text frames if use_context is true.
@@ -1374,13 +1362,14 @@ def build_image_messages(row, protocol="Reason", use_context=False):
   
   parts = [
     IMAGE_GENERIC_FRAMING_PROMPT,
-    IMAGE_CLASSIFICATION_PROMPT + OUTPUT_INSTRUCTION[protocol],
+    IMAGE_CLASSIFICATION_PROMPT
   ]
 
   if use_context:
-    parts.append(
-      f"ARTICLE CONTEXT WITH GOLD TEXT FRAMES:\n{row['article_context']}"
-    )
+    parts.extend([
+      f"ARTICLE CONTEXT WITH GOLD TEXT FRAMES:\n{row['article_context']}",
+      POST_PROMPT
+    ])
 
   return [
     {"role": "system", "content": IMAGE_SYS_PROMPT},
